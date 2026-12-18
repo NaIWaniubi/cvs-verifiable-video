@@ -1,0 +1,237 @@
+name: compiler
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# Supersede an older run for the same ref; release syncs otherwise start
+# duplicate full-matrix jobs and exhaust the free-runner quota.
+concurrency:
+  group: compiler-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Ensure ffmpeg (image preinstalled, minimal fallback)
+        run: |
+          if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+            ffmpeg -version | sed -n '1p'
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
+      # 首跑 CI 实测：runner 无 numpy/scipy → qa-audio 相关 contract 断言 5 红。
+      - name: Install python numerics (qa-audio.py)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-numpy python3-scipy
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Shell scripts parse (R3/RT-09 F9 — install.sh 等无语法门禁曾被 CRLF/引用坑过)
+        run: |
+          for f in install.sh arm.sh templates/concat-and-encode.sh; do
+            bash -n "$f" || exit 1
+            echo "$f BASH_N_OK"
+          done
+
+      - name: Error-code registry
+        run: node scripts/errors.mjs --check
+
+      - name: Font lock present and consistent
+        run: node -e "const fs=require('fs');const l=JSON.parse(fs.readFileSync('shared/fonts.lock.json','utf8'));if(!l.count||!l.setSha256)process.exit(1);console.log('fonts:',l.count,'set',l.setSha256.slice(0,12))"
+
+      # v4.19 CI 实测：干净 checkout 只有 vendored 子集，lint/saveProject 字体集合闸
+      # 报 E_FONT_SET_MISMATCH missing 1187，连锁 116 套红。这是闸的前提（锁包须已还原），
+      # 与 windows-static / golden / render-smoke / cross-machine 同一步，非放宽。
+      - name: Build local fonts (lint audits the locked set)
+        run: node scripts/build-fonts.mjs
+
+      - name: Pure-Node test suites (machine-readable)
+        env:
+          # UNIT 组现含 test-render-perf --quick（真渲染，G1-3）；GitHub ubuntu
+          # 运行器自带 google-chrome。
+          # v4.19 CI 实测：本 job 是「纯 Node 契约」档（名即声明），不该重复 nightly
+          # 的浏览器/像素层——v4.17+ 套件从 66 涨到 128，全量跑要 105 分钟且 40 红
+          # 全是像素相位/加载敏感（G13 族，nightly 才是其归属门禁）。显式 --layer unit。
+          CHROME_EXE: google-chrome
+        run: |
+          set -o pipefail  # G1-1：GitHub bash 默认 `-e` 无 pipefail，`cmd | tee` 会吃 cmd 的退出码（假绿）
+          mkdir -p out
+          node scripts/test-all.mjs --layer unit --json | tee out/test-all.json
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-all-report
+          path: out/test-all.json
+          if-no-files-found: ignore
+
+      - name: Spec gates (pages / theme / APCA)
+        run: node scripts/spec-lint.mjs --spec fixtures/mini-41s/spec.json --root .
+
+      - name: Plan compiler
+        run: node templates/plan.mjs --spec fixtures/mini-41s/spec.json --root . --check
+
+      # G1-6：`npm run gate` 进 CI 的静帧档（errors --check + build-combos --check
+      # + lint + plan --check + determinism-check 不带 --video）。视频档 determinism
+      # 留在 nightly（G1-5），避免每次 push 跑整段重编。
+      - name: Gate (static-frame tier)
+        env:
+          CHROME_EXE: google-chrome
+        run: |
+          set -o pipefail
+          npm run gate
+
+      - name: CLI smoke
+        run: |
+          node bin/cvs.mjs new "赛博像素的宣传片，30秒竖屏" --out out/ci.spec.json
+          node bin/cvs.mjs lint out/ci.spec.json --root .
+          node bin/cvs.mjs plan out/ci.spec.json --root . --check
+
+      - name: Motion profile smoke
+        run: |
+          node bin/cvs.mjs motion list
+          node bin/cvs.mjs motion derive --kind promo --style cyber-pixel
+          node bin/cvs.mjs motion matrix
+
+  golden:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build local fonts
+        run: node scripts/build-fonts.mjs
+
+      - name: Ensure ffmpeg (golden W_RASTER_PHASE pixel fallback)
+        run: |
+          if command -v ffmpeg >/dev/null 2>&1; then
+            ffmpeg -version | sed -n '1p'
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
+      # First compare against the committed baseline when Chrome/fonts match.
+      # A mismatch is an explicit skip, never a silent pass. Then prove same-machine
+      # stability with a second render pass.
+      - name: Golden committed-baseline check
+        env:
+          CHROME_EXE: google-chrome
+        run: node scripts/golden.mjs --check
+
+      - name: Golden same-machine self-check
+        env:
+          CHROME_EXE: google-chrome
+        run: node scripts/golden.mjs --selfcheck
+
+  windows-static:
+    # 跨平台契约：Windows 路径 / CRLF / 反斜杠不能只在作者机器上成立。
+    # 不渲染，只跑纯模块与 spec 闸门。
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      # 新仓首跑实测：windows runner 同样缺 numpy（qa-audio 断言 5 红），与 ubuntu 同因。
+      - name: Install python numerics (qa-audio.py)
+        run: pip install --quiet numpy scipy
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      # 与 ubuntu-static 同因（v4.19 CI 首夜实测）：cvs lint 内置字体集合闸，
+      # 干净 checkout 只有子集，必须先还原锁定包——这是闸的前提，不是放宽。
+      - name: Build local fonts (lint audits the locked set)
+        run: node scripts/build-fonts.mjs
+
+      - name: install.ps1 parses (R2-08 — v2.4 shipped with every $ stripped)
+        shell: pwsh
+        run: |
+          $tokens = $null; $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'install.ps1'), [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          Write-Host 'install.ps1 PARSE_OK'
+
+      - name: Pure-Node tests
+        run: node scripts/test-core.mjs
+
+      - name: Compiler contract
+        run: node scripts/test-compiler-contract.mjs
+
+      - name: Versioning contract
+        run: node scripts/test-versioning.mjs
+
+      - name: Type tokens (static half)
+        run: node scripts/test-type-tokens.mjs
+
+      - name: Spec gates
+        run: node scripts/spec-lint.mjs --spec fixtures/mini-41s/spec.json --root .
+
+      - name: Plan gates
+        run: node bin/cvs.mjs plan fixtures/mini-41s/spec.json --root . --check
+
+  # Rust 第二实现差分台（docs/RUST-REWRITE.md S1b）：硬门禁——
+  # 7 fixtures 的 plan.json 必须与 Node 逐字节同 sha256；错误码/退出码差分 16/16 相同；
+  # unimplemented 不再允许过关（parity.mjs 判红）。
+  rust-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      # plan.mjs 按 lock 校验字体字节（1194 个）；干净 checkout 只有子集，必须先还原。
+      - name: Build local fonts (plan validates the locked set)
+        run: node scripts/build-fonts.mjs
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Build cvs-rs
+        run: cargo build -p cvs-cli
+
+      - name: Rust unit tests (numfmt / jsjson / spec-plan slices)
+        run: cargo test -p cvs-core
+
+      - name: Parity harness (plan.json byte equality)
+        run: node tools/parity/parity.mjs
+
+      - name: Parity harness (error codes / exit codes)
+        run: node tools/parity/errors.mjs

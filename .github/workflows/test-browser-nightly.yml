@@ -1,0 +1,129 @@
+name: test-browser-nightly
+
+# R3-审计（RT-09 F1，P0）：主 CI 从不跑浏览器套件——逐像素验收（frames）
+# 与真实编译 e2e（server/test-api）全靠人肉。nightly + 手动触发补上门禁。
+on:
+  schedule:
+    # 每天 03:17 UTC（错峰整点，避开整点排队洪峰）
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Ensure ffmpeg (image preinstalled, minimal fallback)
+        run: |
+          if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+            ffmpeg -version | sed -n '1p'
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
+      - name: Install python numerics (qa-audio.py)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-numpy python3-scipy
+
+      # v4.19 nightly 首跑实测：test-catalog 的字体元数据 probe 需要 fontTools
+      # （ModuleNotFoundError 2 红）。这是套件前提，不是放宽断言。
+      # 修：runner 上系统 site-packages 不可写，`pip install` 落到 user site
+      # （~/.local/...），而 probe 用 `python -I`（孤立模式隐含 -s，忽略 user
+      # site）所以仍报缺。改用 `python3 -m pip --target` 装到固定目录，经
+      # CVS_FONTTOOLS_PATH 交给测试；测试在隔离进程里只把这一个目录加入
+      # sys.path。解释器与安装器统一走 python3，并在本步骤自检 -I 可见性。
+      - name: Install python font tooling (test-catalog font probe)
+        run: |
+          set -euo pipefail
+          PYTHON_BIN=""
+          for candidate in "${PYTHON:-}" python3 python; do
+            if [ -n "$candidate" ] && command -v "$candidate" >/dev/null 2>&1 \
+              && "$candidate" -m pip --version >/dev/null 2>&1; then
+              PYTHON_BIN="$candidate"
+              break
+            fi
+          done
+          if [ -z "$PYTHON_BIN" ]; then
+            echo "no Python interpreter with pip available" >&2
+            exit 1
+          fi
+          TARGET="$RUNNER_TEMP/fonttools"
+          rm -rf "$TARGET"
+          # woff2 解码需要 brotli 扩展（缺了 TTFont(woff2) 报 ImportError: No module named brotli）
+          "$PYTHON_BIN" -m pip install --quiet --target "$TARGET" fonttools brotli
+          echo "CVS_FONTTOOLS_PATH=$TARGET" >> "$GITHUB_ENV"
+          "$PYTHON_BIN" -I -c "import sys; sys.path.insert(0, '$TARGET'); import fontTools, brotli; print('fontTools', fontTools.version)"
+
+      - name: Install Chrome
+        # G1-5：旧版 `sudo apt install ./x.deb || sudo apt -f -y && sudo apt install x.deb`
+        # 因 shell 优先级（A || (B && C)）在正常路径之外的兜底里执行错误命令（exit 100：
+        # 拿裸文件名当包名装）。改为顺序结构：直接装 deb，失败才修依赖并重装同一个 deb，
+        # 最终仍失败则步骤硬失败（不再吞错）。
+        run: |
+          set -o pipefail
+          wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          if ! sudo apt-get install -y ./google-chrome-stable_current_amd64.deb; then
+            sudo apt-get -f -y install
+            sudo apt-get install -y ./google-chrome-stable_current_amd64.deb
+          fi
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build local fonts
+        run: node scripts/build-fonts.mjs
+
+      - name: All layers, batch A (unit + integration 层的前半)
+        env:
+          CHROME_EXE: google-chrome
+        run: |
+          set -o pipefail  # G1-1：同 compiler.yml，防 `| tee` 吃退出码
+          mkdir -p out
+          # v4.19：compiler 的 static job 已收窄为 --layer unit（每 push 的纯 Node 契约档，
+          # 与 job 名一致）；integration 层改由本 nightly 覆盖，避免丢门禁。
+          # 分两批的原因：单套 integration 预算上限 900s（test-test-all 钉死），而
+          # test-golden / test-style-pages-render 在 runner 上单套就可能超——按层分片跑，
+          # 既守住预算纪律，又不让一套拖死整轮。
+          node scripts/test-all.mjs --layer unit --json | tee out/test-browser-unit.json
+
+      - name: All layers, batch B (integration + browser, 分片)
+        env:
+          CHROME_EXE: google-chrome
+        run: |
+          set -o pipefail
+          mkdir -p out
+          node scripts/test-all.mjs --layer integration --json --concurrency 1 \
+            | tee out/test-browser-integration.json
+
+      - name: Full 41s strict build + attestation
+        env:
+          CHROME_EXE: google-chrome
+        run: |
+          set -o pipefail
+          npm run fixture:e2e
+          node bin/cvs.mjs attest out/mini-41s/master.mp4
+          node bin/cvs.mjs attest out/mini-41s/master.mp4 --verify out/mini-41s/master.attestation.json
+
+      # v4.17：impact 相位量化 + ink-wash 静态层预烘焙后，本机 3 连跑 framemd5 全同。
+      # 视频级冷重跑恢复为硬门禁，不再用 continue-on-error 把回归藏成绿灯。
+      - name: Video-level cold re-run determinism
+        env:
+          CHROME_EXE: google-chrome
+        run: |
+          set -o pipefail
+          node scripts/determinism-check.mjs --video --duration 1 --runs 3
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-browser-report
+          path: out/test-browser-*.json
+          if-no-files-found: ignore

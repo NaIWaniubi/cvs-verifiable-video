@@ -1,0 +1,102 @@
+name: render-smoke
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A second push to the same ref supersedes the older run. Without this, the
+# release workflow (main + tag + mirror sync) starts several identical jobs and
+# burns free-runner quota before the newest tree can report.
+concurrency:
+  group: render-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CHROME_EXE: /usr/bin/google-chrome
+      FFMPEG: ffmpeg
+      FFPROBE: ffprobe
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      # GitHub's Ubuntu image normally ships ffmpeg/ffprobe. The old workflow
+      # always ran apt-get and pulled a large Recommends tree; on a slow mirror
+      # that alone hit the 20-minute job timeout before any test ran.
+      - name: Ensure ffmpeg (preinstalled image or minimal fallback)
+        run: |
+          set -o pipefail
+          if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+            ffmpeg -version | sed -n '1p'
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
+      - name: Install npm deps (fontsource + Playwright core)
+        run: npm ci --no-audit --no-fund
+
+      # Render the same @fontsource woff2 stack used by the authoring machine.
+      # The old placeholder + system fonts-noto-cjk made the determinism smoke
+      # test prove reproducibility of a different font stack.
+      - name: Build local fonts (same stack as product)
+        run: node scripts/build-fonts.mjs
+
+      - name: Pure-module tests
+        run: node scripts/test-core.mjs
+
+      # v4.13.0：G3-5（HUD 合成 APCA）+ 主题极性一般解落地后 --strict 本机 exit 0，
+      # KNOWN_RED 清零，恢复硬闸（护栏历史见 GAPS G1-4/G3-5 与本文件 git 记录）。
+      - name: Theme audit (WCAG + APCA)
+        run: node scripts/theme-audit.mjs --strict
+
+      - name: Timeline check (61 s example)
+        run: node templates/timeline.mjs --spec templates/timeline.example.json --check
+
+      - name: Determinism (same t, two fresh browsers)
+        run: node scripts/determinism-check.mjs --page "templates/segment.html?theme=coral-noir" --t 0.5
+
+      - name: Render 2 s smoke segment (system Chrome + raw CDP)
+        run: |
+          mkdir -p out/smoke
+          node templates/render-segment.mjs \
+            --page templates/segment.html \
+            --out out/smoke/seg.mp4 \
+            --duration 2 --fps 30 --capture auto \
+            --browser "$CHROME_EXE"
+
+      - name: Synthesize 2 s audio and encode
+        run: |
+          ffmpeg -y -hide_banner -loglevel error -f lavfi -i "sine=frequency=220:duration=2" \
+            -ar 48000 -ac 2 out/smoke/audio.wav
+          printf "file '%s'\n" "$(pwd)/out/smoke/seg.mp4" > out/smoke/segments.txt
+          bash templates/concat-and-encode.sh --platform master --no-loudnorm \
+            out/smoke/segments.txt out/smoke/audio.wav out/smoke/final.mp4 2 30
+
+      - name: Video QA
+        run: |
+          node scripts/qa-video.mjs out/smoke/final.mp4 \
+            --width 1920 --height 1080 --fps 30 --duration 2 \
+            --ref out/smoke/seg.mp4 --min-vmaf 90 \
+            --json out/smoke/qa.json --contact out/smoke/contact.jpg
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: smoke-${{ github.sha }}
+          path: |
+            out/smoke/
+            qa/
+          if-no-files-found: warn
+          retention-days: 7

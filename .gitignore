@@ -1,0 +1,74 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# agent swarm scratch / collaboration ledgers (never ship in the public repo — audit FINDING-13)
+.team/
+.cluster/
+.zcode-fleet/
+
+# local agent runtime state — browser profiles may contain cookies/login sessions
+.cvs/browser/
+.cvs/bot/
+.cvs/active-project.json
+
+# build products / rendered media
+out/
+analysis/
+tmp/
+*.mp4
+*.mov
+*.wav
+*.m4a
+*.mp3
+*.webm
+# G11：仓库内的成品 demo/目录图是**故意的**对外证据，显式豁免防被上面的通配静默吞掉
+# （审计 G11 实测：直接 git add 会被静默忽略，用户以为提交了）
+!assets/demos/**
+!assets/catalog/**.png
+# v4.19 nightly 实测：CC0 鼓采样是 test-audio-premium 的输入（12 个 wav / 289KB），
+# 被上面的 *.wav 通配静默吞掉 → CI 干净 checkout 报 ENOENT。只豁免采样库，不豁免产物音频。
+!assets/audio/**
+*.log
+
+# local planning scratch (durable roadmap lives in docs/ROADMAP-*.md)
+task_plan.md
+findings.md
+progress.md
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# python cache
+__pycache__/
+*.pyc
+
+# generated fonts (scripts/build-fonts.mjs; rebuild with `bash arm.sh`)
+# Keep the large npm-derived bundle ignored, but ship the vendored font,
+# its license, and the compact UI subsets required by a clean checkout.
+shared/fonts/*
+!shared/fonts/ma-shan-zheng-*.woff2
+!shared/fonts/ma-shan-zheng-*.txt
+!shared/fonts/ui/
+!shared/fonts/ui/**
+!shared/fonts/licenses/
+shared/fonts/licenses/*
+!shared/fonts/licenses/ma-shan-zheng.txt
+
+# v2 QA / optional AI lane
+qa/
+ai/cache/
+assets/ai/
+assets/imported/
+assets/generated/
+assets/luts/imported/
+.theme-preview-tmp/
+*.passlog*
+# cvs ship 目录模式产物（--out dir，默认落工作区根）
+/ship-*/
+
+# Rust build products (target/ never ships; Cargo.lock IS committed)
+target/
